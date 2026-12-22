@@ -58,6 +58,10 @@ endif
 %.o: %.c
 	${CC} $(CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
+# Match KernelPatch's optimized clean-policy conversion path without changing
+# the hook object's compilation mode or callback code generation.
+selinux_policy.o: CFLAGS += -O2 -finline-functions
+
 .PHONY: clean
 clean:
 	rm -rf *.kpm
