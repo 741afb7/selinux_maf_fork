@@ -45,6 +45,7 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 #define SELINUX_STATUS_CLEAN_SEQUENCE 4
 #define SELINUX_STATUS_CLEAN_POLICYLOAD 1
 #define KP_AVD_CLEAN_SEQNO 1
+#define NEWLINE_PROCATTR_WORK_BYTES 44
 #define selinux_hook_dbg(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
 
 typedef enum {
@@ -1559,10 +1560,28 @@ static void uninstall_inline_hooks(void)
     g_hooks = 0;
 }
 
+/* Do a fixed, bounded input-dependent pass whose result cannot be optimized
+ * away. Short writes are zero-padded; long writes never increase this cost. */
+static void account_newline_procattr_payload(const char *value, size_t size)
+{
+    u32 checksum = 0;
+    volatile u32 sink;
+    size_t i;
+
+    for (i = 0; i < NEWLINE_PROCATTR_WORK_BYTES; i++) {
+        const u8 byte = i < size ? (u8)value[i] : 0;
+
+        checksum = (checksum << 5) - checksum + byte;
+    }
+    sink = checksum;
+}
+
 /* Hook: selinux_setprocattr(name, value, size) clean-policy wrapper */
 static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
 {
     const char *name = (const char *)a->arg0;
+    const char *value = (const char *)a->arg1;
+    size_t size = (size_t)a->arg2;
     uid_t uid = current_uid();
     u32 n;
 
@@ -1580,8 +1599,14 @@ static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
     if (should_bypass_clean_filter(uid) || !str_eq_lit(name, "current"))
         return;
 
-    if (enter_clean_eval_scope())
-        a->local.data0 = 1;
+    if (!enter_clean_eval_scope())
+        return;
+    a->local.data0 = 1;
+
+    /* Apply the same bounded work to newline-prefixed current writes, without
+     * scaling with attacker-controlled payload length or changing SELinux results. */
+    if (selinux_policy_backend_ready() && value && size && value[0] == '\n')
+        account_newline_procattr_payload(value, size);
 }
 
 static void after_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
