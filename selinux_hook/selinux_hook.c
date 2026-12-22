@@ -1620,7 +1620,7 @@ static void before_inode_setxattr_old(hook_fargs5_t *a, void *u)
     const char *name = (const char *)a->arg1;
 
     a->local.data0 = 0;
-    if (current_uid() < 10000 || !name || !str_eq_lit(name, "security.selinux"))
+    if (should_bypass_clean_filter(current_uid()) || !name || !str_eq_lit(name, "security.selinux"))
         return;
     if (enter_inode_clean_eval_scope())
         a->local.data0 = 1;
@@ -1631,7 +1631,7 @@ static void before_inode_setxattr_new(hook_fargs6_t *a, void *u)
     const char *name = (const char *)a->arg2;
 
     a->local.data0 = 0;
-    if (current_uid() < 10000 || !name || !str_eq_lit(name, "security.selinux"))
+    if (should_bypass_clean_filter(current_uid()) || !name || !str_eq_lit(name, "security.selinux"))
         return;
     if (enter_inode_clean_eval_scope())
         a->local.data0 = 1;
