@@ -1476,11 +1476,6 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
             a->ret = (uint64_t)new_ret;
         }
     }
-
-    selinux_hook_dbg("[selinux_hook] CLEAN /sys/fs/selinux/%s #%u uid=%d comm=%s clean_ret=%ld clean_policydb=%px blob=%px len=%zu query=\"%s\"\n",
-                     probe->node ?: "?", id, probe->uid, current_comm(), live_ret,
-                     READ_ONCE(g_clean_policydb), READ_ONCE(g_clean_policy_blob),
-                     READ_ONCE(g_clean_policy_len), probe->query);
 }
 
 static int install_write_op_hooks(void)
