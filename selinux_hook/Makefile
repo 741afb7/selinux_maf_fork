@@ -45,7 +45,7 @@ INCLUDE_DIRS := . include patch/include linux linux/include linux/security/selin
 
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
-objs := selinux_hook.o
+objs := selinux_hook.o selinux_policy.o
 
 all: selinux_hook_$(SELINUX_VERSION).kpm
 

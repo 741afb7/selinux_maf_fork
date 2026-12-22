@@ -23,6 +23,7 @@
 #include <hook.h>
 #include <kpmodule.h>
 #include <kputils.h>
+#include "selinux_policy.h"
 
 KPM_NAME("selinux_MAF_fork");
 KPM_VERSION("1.1.9.1");
@@ -32,7 +33,7 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 
 #define ACCESS_SAMPLE_MAX 256
 #define ACCESS_PROBE_SLOTS 32
-#define CLEAN_POLICYDB_ALLOC_SIZE 0x4000
+#define CLEAN_POLICYDB_ALLOC_SIZE 0x8000
 #define SELINUX_LEGACY_BLOB_QUERY_MAX VERSION(4, 15, 0)
 #define contains_case_literal(s, len, lit) contains_case_lit((s), (len), (lit), sizeof(lit) - 1)
 
@@ -69,6 +70,9 @@ struct policy_file {
 
 static int (*policydb_read_fn)(struct policydb *policydb, struct policy_file *fp);
 static void (*policydb_destroy_fn)(struct policydb *policydb);
+static unsigned long selinux_inode_setxattr_addr;
+static unsigned long context_to_sid_core_addr;
+static unsigned long context_to_sid_addr;
 static void *(*vmalloc_fn)(unsigned long size);
 static void *(*vmalloc_to_page_fn)(const void *addr);
 static void (*vfree_fn)(const void *addr);
@@ -101,6 +105,7 @@ struct access_probe {
 struct clean_eval_scope {
     void *task;
     u32 depth;
+    u32 inode_depth;
 };
 
 static struct access_probe g_probes[ACCESS_PROBE_SLOTS];
@@ -140,13 +145,25 @@ static void before_security_load_policy(hook_fargs4_t *a, void *u);
 static void after_security_load_policy(hook_fargs4_t *a, void *u);
 static void try_load_clean_policydb_from_blob(const char *reason);
 static bool enter_clean_eval_scope(void);
+static bool enter_inode_clean_eval_scope(void);
 static void leave_clean_eval_scope(void);
+static void leave_inode_clean_eval_scope(void);
 static bool current_in_clean_eval_scope(void);
+static bool current_in_inode_clean_eval_scope(void);
 static int install_write_op_hooks(void);
 static void record_inline_hook(void *func, void *before, void *after);
 static void uninstall_inline_hooks(void);
 static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u);
 static bool install_status_page_redirect(void);
+static void before_inode_setxattr_old(hook_fargs5_t *a, void *u);
+static void before_inode_setxattr_new(hook_fargs6_t *a, void *u);
+static void after_inode_setxattr(hook_fargs6_t *a, void *u);
+static void before_context_to_sid_core_state(hook_fargs7_t *a, void *u);
+static void before_context_to_sid_core_nostate(hook_fargs6_t *a, void *u);
+static void before_context_to_sid_state(hook_fargs5_t *a, void *u);
+static void before_context_to_sid_nostate(hook_fargs4_t *a, void *u);
+static bool install_inode_setxattr_hook(void);
+static bool install_context_to_sid_hook(void);
 
 /*
  * Patch the seqno field (5th whitespace-separated token, formatted as "%u")
@@ -436,6 +453,8 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("selinux_state"),
     SYMBOL_CACHE_ENTRY("security_load_policy"),
     SYMBOL_CACHE_ENTRY("security_context_to_sid"),
+    SYMBOL_CACHE_ENTRY("security_context_to_sid_core"),
+    SYMBOL_CACHE_ENTRY("selinux_inode_setxattr"),
     SYMBOL_CACHE_ENTRY("policydb_read"),
     SYMBOL_CACHE_ENTRY("policydb_destroy"),
     SYMBOL_CACHE_ENTRY("flex_array_get"),
@@ -695,6 +714,11 @@ static void *lookup_name_optional_suffix(const char *base)
     return (void *)addr;
 }
 
+unsigned long selinux_hook_lookup_symbol(const char *name)
+{
+    return (unsigned long)lookup_name_optional_suffix(name);
+}
+
 /*
  * Some LTO kernels expose context_struct_compute_av only as a numbered local
  * symbol (for example context_struct_compute_av.72).  Keep this expensive
@@ -897,6 +921,8 @@ static void try_load_clean_policydb_from_blob(const char *reason)
 
     WRITE_ONCE(g_clean_policydb, policydb);
     WRITE_ONCE(g_clean_policydb_direct, true);
+    if (!selinux_policy_backend_set(policydb))
+        pr_warn("[selinux_hook] CLEAN context backend unavailable; inode relabel hook will stay transparent\n");
     pr_info("[selinux_hook] CLEAN policydb_read saved reason=%s policydb=%px blob=%px len=%zu alloc=%u\n",
             reason ?: "(null)", policydb, blob, len, CLEAN_POLICYDB_ALLOC_SIZE);
 }
@@ -1129,9 +1155,51 @@ static bool enter_clean_eval_scope(void)
         }
         g_clean_eval_scopes[empty].task = task;
         g_clean_eval_scopes[empty].depth = 1;
+        g_clean_eval_scopes[empty].inode_depth = 0;
         WRITE_ONCE(g_clean_eval_depth, READ_ONCE(g_clean_eval_depth) + 1);
         entered = true;
     }
+    if (g_raw_spin_unlock_fn)
+        g_raw_spin_unlock_fn(&g_scopes_lock);
+    return true;
+}
+
+static bool enter_inode_clean_eval_scope(void)
+{
+    void *task = current;
+    int empty = -1;
+    int i;
+
+    if (!clean_policydb_redirect_supported() || !READ_ONCE(g_clean_policydb) ||
+        !selinux_policy_backend_ready())
+        return false;
+
+    if (g_raw_spin_lock_fn)
+        g_raw_spin_lock_fn(&g_scopes_lock);
+    for (i = 0; i < CLEAN_EVAL_SCOPE_SLOTS; i++) {
+        if (g_clean_eval_scopes[i].task == task) {
+            g_clean_eval_scopes[i].depth++;
+            g_clean_eval_scopes[i].inode_depth++;
+            WRITE_ONCE(g_clean_eval_depth, READ_ONCE(g_clean_eval_depth) + 1);
+            if (g_raw_spin_unlock_fn)
+                g_raw_spin_unlock_fn(&g_scopes_lock);
+            return true;
+        }
+        if (empty < 0 && !g_clean_eval_scopes[i].task)
+            empty = i;
+    }
+    if (empty < 0) {
+        if (g_raw_spin_unlock_fn)
+            g_raw_spin_unlock_fn(&g_scopes_lock);
+        pr_warn("[selinux_hook] inode clean eval scope slots exhausted task=%px comm=%s\n",
+                task, current_comm());
+        return false;
+    }
+
+    g_clean_eval_scopes[empty].task = task;
+    g_clean_eval_scopes[empty].depth = 1;
+    g_clean_eval_scopes[empty].inode_depth = 1;
+    WRITE_ONCE(g_clean_eval_depth, READ_ONCE(g_clean_eval_depth) + 1);
     if (g_raw_spin_unlock_fn)
         g_raw_spin_unlock_fn(&g_scopes_lock);
     return true;
@@ -1154,12 +1222,42 @@ static void leave_clean_eval_scope(void)
             g_clean_eval_scopes[i].depth = depth - 1;
         } else {
             g_clean_eval_scopes[i].depth = 0;
+            g_clean_eval_scopes[i].inode_depth = 0;
             g_clean_eval_scopes[i].task = NULL;
         }
         if (READ_ONCE(g_clean_eval_depth))
             WRITE_ONCE(g_clean_eval_depth, READ_ONCE(g_clean_eval_depth) - 1);
         if (g_raw_spin_unlock_fn)
         g_raw_spin_unlock_fn(&g_scopes_lock);
+        return;
+    }
+    if (g_raw_spin_unlock_fn)
+        g_raw_spin_unlock_fn(&g_scopes_lock);
+}
+
+static void leave_inode_clean_eval_scope(void)
+{
+    void *task = current;
+    int i;
+
+    if (g_raw_spin_lock_fn)
+        g_raw_spin_lock_fn(&g_scopes_lock);
+    for (i = 0; i < CLEAN_EVAL_SCOPE_SLOTS; i++) {
+        if (g_clean_eval_scopes[i].task != task ||
+            !g_clean_eval_scopes[i].inode_depth)
+            continue;
+        g_clean_eval_scopes[i].inode_depth--;
+        if (g_clean_eval_scopes[i].depth > 1) {
+            g_clean_eval_scopes[i].depth--;
+        } else {
+            g_clean_eval_scopes[i].depth = 0;
+            g_clean_eval_scopes[i].inode_depth = 0;
+            g_clean_eval_scopes[i].task = NULL;
+        }
+        if (READ_ONCE(g_clean_eval_depth))
+            WRITE_ONCE(g_clean_eval_depth, READ_ONCE(g_clean_eval_depth) - 1);
+        if (g_raw_spin_unlock_fn)
+            g_raw_spin_unlock_fn(&g_scopes_lock);
         return;
     }
     if (g_raw_spin_unlock_fn)
@@ -1177,6 +1275,26 @@ static bool current_in_clean_eval_scope(void)
     for (i = 0; i < CLEAN_EVAL_SCOPE_SLOTS; i++) {
         if (g_clean_eval_scopes[i].task == task &&
             g_clean_eval_scopes[i].depth) {
+            in_scope = true;
+            break;
+        }
+    }
+    if (g_raw_spin_unlock_fn)
+        g_raw_spin_unlock_fn(&g_scopes_lock);
+    return in_scope;
+}
+
+static bool current_in_inode_clean_eval_scope(void)
+{
+    void *task = current;
+    int i;
+    bool in_scope = false;
+
+    if (g_raw_spin_lock_fn)
+        g_raw_spin_lock_fn(&g_scopes_lock);
+    for (i = 0; i < CLEAN_EVAL_SCOPE_SLOTS; i++) {
+        if (g_clean_eval_scopes[i].task == task &&
+            g_clean_eval_scopes[i].inode_depth) {
             in_scope = true;
             break;
         }
@@ -1472,6 +1590,84 @@ static void after_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
         leave_clean_eval_scope();
 }
 
+static void before_inode_setxattr_old(hook_fargs5_t *a, void *u)
+{
+    const char *name = (const char *)a->arg1;
+
+    a->local.data0 = 0;
+    if (current_uid() < 10000 || !name || !str_eq_lit(name, "security.selinux"))
+        return;
+    if (enter_inode_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void before_inode_setxattr_new(hook_fargs6_t *a, void *u)
+{
+    const char *name = (const char *)a->arg2;
+
+    a->local.data0 = 0;
+    if (current_uid() < 10000 || !name || !str_eq_lit(name, "security.selinux"))
+        return;
+    if (enter_inode_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void after_inode_setxattr(hook_fargs6_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_inode_clean_eval_scope();
+}
+
+static void before_context_to_sid_common(hook_fargs7_t *a, const char *context,
+                                         u32 context_len, u32 *out_sid,
+                                         gfp_t gfp, bool force)
+{
+    u32 clean_sid = 0;
+    int rc;
+
+    if (!current_in_inode_clean_eval_scope() || force ||
+        !selinux_policy_backend_ready())
+        return;
+    rc = selinux_policy_context_to_sid(context, context_len, &clean_sid, gfp);
+    if (rc) {
+        a->skip_origin = 1;
+        /* The hide contract intentionally collapses all clean-policy lookup
+         * failures (including an unknown type/context) to EINVAL.  This is
+         * distinct from a backend-unavailable case, which is handled above by
+         * leaving the original live-policy call untouched. */
+        a->ret = (uint64_t)(long)-EINVAL;
+    }
+    (void)out_sid;
+}
+
+static void before_context_to_sid_core_state(hook_fargs7_t *a, void *u)
+{
+    before_context_to_sid_common(a, (const char *)a->arg1, (u32)a->arg2,
+                                 (u32 *)a->arg3, (gfp_t)a->arg5,
+                                 (bool)a->arg6);
+}
+
+static void before_context_to_sid_core_nostate(hook_fargs6_t *a, void *u)
+{
+    before_context_to_sid_common((hook_fargs7_t *)a, (const char *)a->arg0,
+                                 (u32)a->arg1, (u32 *)a->arg2,
+                                 (gfp_t)a->arg4, (bool)a->arg5);
+}
+
+static void before_context_to_sid_state(hook_fargs5_t *a, void *u)
+{
+    before_context_to_sid_common((hook_fargs7_t *)a, (const char *)a->arg1,
+                                 (u32)a->arg2, (u32 *)a->arg3,
+                                 (gfp_t)a->arg4, false);
+}
+
+static void before_context_to_sid_nostate(hook_fargs4_t *a, void *u)
+{
+    before_context_to_sid_common((hook_fargs7_t *)a, (const char *)a->arg0,
+                                 (u32)a->arg1, (u32 *)a->arg2,
+                                 (gfp_t)a->arg3, false);
+}
+
 /*
  * Return a clean backing page when an app opens /sys/fs/selinux/status.
  * sel_open_handle_status() stores selinux_kernel_status_page()'s return value
@@ -1554,6 +1750,108 @@ static bool install_status_page_redirect(void)
     return true;
 }
 
+static bool install_inode_setxattr_hook(void)
+{
+    unsigned long addr;
+    hook_err_t err;
+    bool modern;
+    void *before;
+    int argc;
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_inode_setxattr");
+    selinux_inode_setxattr_addr = addr;
+    modern = kver >= VERSION(5, 12, 0);
+    before = modern ? (void *)before_inode_setxattr_new
+                    : (void *)before_inode_setxattr_old;
+    argc = modern ? 6 : 5;
+
+    pr_info("[selinux_hook] inode_setxattr ABI=%s argc=%d addr=%px\n",
+            modern ? "new" : "old", argc, (void *)addr);
+    if (!addr) {
+        pr_warn("[selinux_hook] inode_setxattr unavailable: selinux_inode_setxattr unresolved\n");
+        return false;
+    }
+    if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        pr_warn("[selinux_hook] inode_setxattr unavailable: hook record slots exhausted\n");
+        return false;
+    }
+
+    err = modern
+        ? hook_wrap((void *)addr, 6, before_inode_setxattr_new,
+                    after_inode_setxattr, NULL)
+        : hook_wrap((void *)addr, 5, before_inode_setxattr_old,
+                    after_inode_setxattr, NULL);
+    if (err != HOOK_NO_ERR) {
+        pr_warn("[selinux_hook] inode_setxattr unavailable: hook install failed err=%d\n",
+                (int)err);
+        return false;
+    }
+    record_inline_hook((void *)addr, before, after_inode_setxattr);
+    pr_info("[selinux_hook] inode_setxattr installed ABI=%s addr=%px\n",
+            modern ? "new" : "old", (void *)addr);
+    return true;
+}
+
+static bool install_context_to_sid_hook(void)
+{
+    unsigned long addr;
+    hook_err_t err;
+    bool stateful;
+    bool core;
+    int argc;
+    void *before;
+    const char *symbol;
+
+    if (kver < VERSION(5, 5, 0)) {
+        pr_info("[selinux_hook] context-to-SID hook: legacy string_to_context_struct path\n");
+        return false;
+    }
+    if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        pr_warn("[selinux_hook] context-to-SID hook unavailable: hook record slots exhausted\n");
+        return false;
+    }
+
+    stateful = selinux_state_arg_required();
+    addr = (unsigned long)lookup_name_optional_suffix("security_context_to_sid_core");
+    core = addr != 0;
+    if (core) {
+        context_to_sid_core_addr = addr;
+        argc = stateful ? 7 : 6;
+        before = stateful ? (void *)before_context_to_sid_core_state
+                          : (void *)before_context_to_sid_core_nostate;
+        symbol = "security_context_to_sid_core";
+        err = stateful
+            ? hook_wrap((void *)addr, 7, before_context_to_sid_core_state, NULL, NULL)
+            : hook_wrap((void *)addr, 6, before_context_to_sid_core_nostate, NULL, NULL);
+    } else {
+        addr = (unsigned long)lookup_name_optional_suffix("security_context_to_sid");
+        context_to_sid_addr = addr;
+        if (!addr) {
+            pr_warn("[selinux_hook] context-to-SID hook unavailable: core and wrapper symbols missing\n");
+            return false;
+        }
+        argc = stateful ? 5 : 4;
+        before = stateful ? (void *)before_context_to_sid_state
+                          : (void *)before_context_to_sid_nostate;
+        symbol = "security_context_to_sid";
+        err = stateful
+            ? hook_wrap((void *)addr, 5, before_context_to_sid_state, NULL, NULL)
+            : hook_wrap((void *)addr, 4, before_context_to_sid_nostate, NULL, NULL);
+    }
+
+    pr_info("[selinux_hook] context-to-SID candidate symbol=%s ABI=%s argc=%d addr=%px\n",
+            symbol, stateful ? "state" : "nostate", argc, (void *)addr);
+    if (err != HOOK_NO_ERR) {
+        pr_warn("[selinux_hook] context-to-SID hook unavailable: %s install failed err=%d\n",
+                symbol, (int)err);
+        return false;
+    }
+    record_inline_hook((void *)addr, before, NULL);
+    pr_info("[selinux_hook] context-to-SID hook installed symbol=%s ABI=%s addr=%px\n",
+            symbol, stateful ? "state" : "nostate", (void *)addr);
+    return true;
+}
+
 static long init(const char *args, const char *event, void *__user r)
 {
     unsigned long addr;
@@ -1620,6 +1918,16 @@ static long init(const char *args, const char *event, void *__user r)
         pr_warn("[selinux_hook] cannot find security_context_to_sid, procattr clean-policy redirect unavailable\n");
     if (!policydb_read_fn || !policydb_destroy_fn)
         pr_warn("[selinux_hook] cannot find policydb_read/policydb_destroy, clean policydb redirect disabled\n");
+    pr_info("[selinux_hook] CLEAN context backend ready=%d\n",
+            selinux_policy_backend_ready() ? 1 : 0);
+
+    /* These hooks are deliberately best-effort.  A missing symbol or an ABI
+     * mismatch must leave the stock SELinux path available and must not abort
+     * the rest of the module. */
+    install_inode_setxattr_hook();
+    if (kver >= VERSION(5, 5, 0))
+        install_context_to_sid_hook();
+
     bool status_page_redirect = false;
     status_page_redirect = install_status_page_redirect();
     if (status_page_redirect) pr_info("[selinux_hook] status page redirect successfully\n");
@@ -1721,6 +2029,10 @@ static long init(const char *args, const char *event, void *__user r)
 static long exit_(void *__user r)
 {
     uninstall_inline_hooks();
+
+    /* The backend owns an independent sidtab but borrows the parsed policydb;
+     * tear it down before releasing that policydb. */
+    selinux_policy_backend_destroy();
 
     /*
      * The fake page is returned through selinux_kernel_status_page() and may
