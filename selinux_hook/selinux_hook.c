@@ -26,7 +26,7 @@
 #include "selinux_policy.h"
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.1");
+KPM_VERSION("1.1.9.2");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
