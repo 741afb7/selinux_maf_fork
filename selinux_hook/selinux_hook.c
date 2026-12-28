@@ -84,7 +84,6 @@ static ssize_t (*kernel_read_fn)(struct file *file, void *buf, size_t count, lof
 static loff_t (*vfs_llseek_fn)(struct file *file, loff_t offset, int whence);
 static long g_status_private_data_off = -1;
 static long g_status_f_op_off = -1;
-static bool g_status_read_hooked;
 static bool g_status_open_hooked;
 static void *g_selinux_state;
 
@@ -162,8 +161,7 @@ static void record_inline_hook(void *func, void *before, void *after);
 static void uninstall_inline_hooks(void);
 static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u);
 static bool install_status_page_redirect(void);
-static bool install_status_read_open_hooks(void);
-static void before_sel_read_handle_status(hook_fargs4_t *a, void *u);
+static bool install_status_open_hook(void);
 static void after_status_open(hook_fargs2_t *a, void *u);
 static void before_inode_setxattr_old(hook_fargs5_t *a, void *u);
 static void before_inode_setxattr_new(hook_fargs6_t *a, void *u);
@@ -482,7 +480,6 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("selinux_complete_init"),
     SYMBOL_CACHE_ENTRY("selinux_policy_commit"),
     SYMBOL_CACHE_ENTRY("sel_handle_status_ops"),
-    SYMBOL_CACHE_ENTRY("sel_read_handle_status"),
     SYMBOL_CACHE_ENTRY("sel_open_handle_status"),
     SYMBOL_CACHE_ENTRY("my_sel_open_handle_status"),
 };
@@ -1772,12 +1769,7 @@ static void before_context_to_sid_nostate(hook_fargs4_t *a, void *u)
                                  (gfp_t)a->arg3, false);
 }
 
-/*
- * Return a clean backing page when an app opens /sys/fs/selinux/status.
- * sel_open_handle_status() stores selinux_kernel_status_page()'s return value
- * in filp->private_data, so redirecting the page factory covers both the read
- * and mmap paths without relying on any private structure offsets.
- */
+/* Return the clean backing page from the kernel status page factory. */
 static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u)
 {
     void *page;
@@ -1998,43 +1990,6 @@ static long resolve_status_private_data_offset(void)
     return off;
 }
 
-static void before_sel_read_handle_status(hook_fargs4_t *a, void *u)
-{
-    unsigned long buf = (unsigned long)a->arg1;
-    size_t count = (size_t)a->arg2;
-    loff_t *ppos = (loff_t *)a->arg3;
-    loff_t pos = ppos ? *ppos : 0;
-    size_t n;
-    int copied;
-
-    if (should_bypass_clean_filter(current_uid()))
-        return;
-    if (pos < 0) {
-        a->ret = (uint64_t)(long)-EINVAL;
-        a->skip_origin = 1;
-        return;
-    }
-    if (!count || pos >= (loff_t)SELINUX_STATUS_SIZE) {
-        a->ret = 0;
-        a->skip_origin = 1;
-        return;
-    }
-    n = count;
-    if (n > (size_t)(SELINUX_STATUS_SIZE - pos))
-        n = (size_t)(SELINUX_STATUS_SIZE - pos);
-    copied = compat_copy_to_user((void *)buf, g_clean_status_bytes + pos,
-                                 (int)n);
-    if (copied <= 0) {
-        a->ret = (uint64_t)(long)-EFAULT;
-        a->skip_origin = 1;
-        return;
-    }
-    if (ppos)
-        *ppos = pos + (loff_t)copied;
-    a->ret = (uint64_t)copied;
-    a->skip_origin = 1;
-}
-
 static void after_status_open(hook_fargs2_t *a, void *u)
 {
     struct file *filp = (struct file *)a->arg1;
@@ -2076,60 +2031,44 @@ static void after_status_open(hook_fargs2_t *a, void *u)
     }
 }
 
-static bool install_status_read_open_hooks(void)
+static bool install_status_open_hook(void)
 {
+    const char *names[] = {
+        "my_sel_open_handle_status",
+        "sel_open_handle_status",
+    };
     unsigned long addr;
+    unsigned long previous = 0;
     hook_err_t err;
-    bool installed = false;
+    size_t i;
 
-    addr = (unsigned long)lookup_name_optional_suffix("sel_read_handle_status");
-    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
-        err = hook_wrap((void *)addr, 4, before_sel_read_handle_status,
-                        NULL, NULL);
-        if (err == HOOK_NO_ERR) {
-            record_inline_hook((void *)addr, before_sel_read_handle_status, NULL);
-            WRITE_ONCE(g_status_read_hooked, true);
-            installed = true;
-            pr_info("[selinux_hook] status read hook installed @%px\n",
-                    (void *)addr);
-        } else {
-            pr_warn("[selinux_hook] status read hook failed err=%d\n", (int)err);
+    if (READ_ONCE(g_status_open_hooked))
+        return true;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        addr = (unsigned long)lookup_name_optional_suffix(names[i]);
+        if (!addr || addr == previous)
+            continue;
+        previous = addr;
+        if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+            pr_warn("[selinux_hook] status open hook slots exhausted\n");
+            break;
         }
-    }
-
-    {
-        const char *names[] = {
-            "my_sel_open_handle_status",
-            "sel_open_handle_status",
-        };
-        unsigned long previous = 0;
-
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-            addr = (unsigned long)lookup_name_optional_suffix(names[i]);
-            if (!addr || addr == previous)
-                continue;
-            previous = addr;
-            if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
-                pr_warn("[selinux_hook] status open hook slots exhausted\n");
-                break;
-            }
-            err = hook_wrap((void *)addr, 2, NULL, after_status_open, NULL);
-            if (err != HOOK_NO_ERR) {
-                pr_warn("[selinux_hook] status open hook failed @%px err=%d\n",
-                        (void *)addr, (int)err);
-                continue;
-            }
-            record_inline_hook((void *)addr, NULL, after_status_open);
-            WRITE_ONCE(g_status_open_hooked, true);
-            installed = true;
-            pr_info("[selinux_hook] status open hook installed @%px\n",
-                    (void *)addr);
+        err = hook_wrap((void *)addr, 2, NULL, after_status_open, NULL);
+        if (err != HOOK_NO_ERR) {
+            pr_warn("[selinux_hook] status open hook failed @%px err=%d\n",
+                    (void *)addr, (int)err);
+            continue;
         }
+        record_inline_hook((void *)addr, NULL, after_status_open);
+        WRITE_ONCE(g_status_open_hooked, true);
+        pr_info("[selinux_hook] status open hook installed @%px\n",
+                (void *)addr);
     }
 
     if (READ_ONCE(g_status_private_data_off) < 0)
         resolve_status_private_data_offset();
-    return installed;
+    return READ_ONCE(g_status_open_hooked);
 }
 
 static bool install_status_page_redirect(void)
@@ -2373,13 +2312,11 @@ static long init(const char *args, const char *event, void *__user r)
     if (status_page_redirect) pr_info("[selinux_hook] status page redirect successfully\n");
     else pr_warn("[selinux_hook] status page redirect failed\n");
     /* On failure, leave the kernel's native status mmap path untouched. */
-    if (install_status_read_open_hooks())
-        pr_info("[selinux_hook] status read/open camouflage hooks installed read=%d open=%d private_data_off=%ld\n",
-                READ_ONCE(g_status_read_hooked) ? 1 : 0,
-                READ_ONCE(g_status_open_hooked) ? 1 : 0,
+    if (install_status_open_hook())
+        pr_info("[selinux_hook] status open camouflage hook installed private_data_off=%ld\n",
                 READ_ONCE(g_status_private_data_off));
     else
-        pr_warn("[selinux_hook] status read/open hooks unavailable\n");
+        pr_warn("[selinux_hook] status open hook unavailable\n");
 
     if (!security_load_policy_fn) {
         pr_warn("[selinux_hook] cannot find security_load_policy, deferred clean policy capture disabled\n");
@@ -2488,7 +2425,6 @@ static long exit_(void *__user r)
                 g_fake_status_page);
         g_fake_status_page = NULL;
         WRITE_ONCE(g_status_page_redirect_hooked, false);
-        WRITE_ONCE(g_status_read_hooked, false);
         WRITE_ONCE(g_status_open_hooked, false);
         WRITE_ONCE(g_status_private_data_off, -1);
         WRITE_ONCE(g_status_f_op_off, -1);
