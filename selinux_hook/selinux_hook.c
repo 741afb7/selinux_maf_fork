@@ -44,6 +44,7 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 #define SELINUX_STATUS_SIZE 20
 #define SELINUX_STATUS_CLEAN_SEQUENCE 4
 #define SELINUX_STATUS_CLEAN_POLICYLOAD 1
+#define SELINUX_STATUS_BTF_MAX_SIZE (64U * 1024U * 1024U)
 #define KP_AVD_CLEAN_SEQNO 1
 #define NEWLINE_PROCATTR_WORK_BYTES 44
 #define selinux_hook_dbg(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
@@ -54,9 +55,9 @@ typedef enum {
     SEL_HOOK_STATE_UNSUPORRT
 } sel_hook_state_t;
 
-static void *g_funcs[24];
-static void *g_hook_befores[24];
-static void *g_hook_afters[24];
+static void *g_funcs[32];
+static void *g_hook_befores[32];
+static void *g_hook_afters[32];
 static int g_hooks;
 static long (*copy_from_kernel_nofault_fn)(void *dst, const void *src, size_t size);
 static int (*security_load_policy_fn)(void *data, size_t len, struct selinux_load_state *load_state);
@@ -81,6 +82,10 @@ static struct file *(*filp_open_fn)(const char *filename, int flags, umode_t mod
 static int (*filp_close_fn)(struct file *filp, fl_owner_t id);
 static ssize_t (*kernel_read_fn)(struct file *file, void *buf, size_t count, loff_t *pos);
 static loff_t (*vfs_llseek_fn)(struct file *file, loff_t offset, int whence);
+static long g_status_private_data_off = -1;
+static long g_status_f_op_off = -1;
+static bool g_status_read_hooked;
+static bool g_status_open_hooked;
 static void *g_selinux_state;
 
 static bool g_selinux_ready;
@@ -156,6 +161,9 @@ static void record_inline_hook(void *func, void *before, void *after);
 static void uninstall_inline_hooks(void);
 static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u);
 static bool install_status_page_redirect(void);
+static bool install_status_read_open_hooks(void);
+static void before_sel_read_handle_status(hook_fargs4_t *a, void *u);
+static void after_status_open(hook_fargs2_t *a, void *u);
 static void before_inode_setxattr_old(hook_fargs5_t *a, void *u);
 static void before_inode_setxattr_new(hook_fargs6_t *a, void *u);
 static void after_inode_setxattr(hook_fargs6_t *a, void *u);
@@ -472,6 +480,10 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("string_to_context_struct"),
     SYMBOL_CACHE_ENTRY("selinux_complete_init"),
     SYMBOL_CACHE_ENTRY("selinux_policy_commit"),
+    SYMBOL_CACHE_ENTRY("sel_handle_status_ops"),
+    SYMBOL_CACHE_ENTRY("sel_read_handle_status"),
+    SYMBOL_CACHE_ENTRY("sel_open_handle_status"),
+    SYMBOL_CACHE_ENTRY("my_sel_open_handle_status"),
 };
 
 #define SYMBOL_CACHE_COUNT (sizeof(g_symbol_cache) / sizeof(g_symbol_cache[0]))
@@ -1712,6 +1724,342 @@ static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u)
     a->skip_origin = 1;
 }
 
+/* Resolve the two file members from raw vmlinux BTF.  This intentionally only
+ * parses the BTF kinds needed to walk type records and locate direct members
+ * of struct file; malformed or unsupported data is rejected. */
+struct status_btf_header {
+    u16 magic;
+    u8 version;
+    u8 flags;
+    u32 hdr_len;
+    u32 type_off;
+    u32 type_len;
+    u32 str_off;
+    u32 str_len;
+};
+
+static u32 status_btf_u32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) |
+           ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static bool status_btf_name_eq(const char *strs, u32 str_len, u32 off,
+                               const char *wanted)
+{
+    size_t i = 0;
+
+    if (!off || off >= str_len || !wanted)
+        return false;
+    while (off + i < str_len && wanted[i] && strs[off + i] == wanted[i])
+        i++;
+    return !wanted[i] && off + i < str_len && strs[off + i] == '\0';
+}
+
+static unsigned long status_btf_record_size(const u8 *p, const u8 *end)
+{
+    u32 info, kind, vlen;
+    u64 extra, total;
+
+    if (!p || p > end || (size_t)(end - p) < 12)
+        return 0;
+    info = status_btf_u32(p + 4);
+    kind = (info >> 24) & 0x1f;
+    vlen = info & 0xffff;
+    switch (kind) {
+    case 1:  /* INT */
+    case 14: /* VAR */
+    case 17: /* DECL_TAG */
+        extra = 4;
+        break;
+    case 3:  /* ARRAY */
+        extra = 12;
+        break;
+    case 4:  /* STRUCT */
+    case 5:  /* UNION */
+    case 15: /* DATASEC */
+    case 19: /* ENUM64 */
+        extra = (u64)vlen * 12;
+        break;
+    case 6:  /* ENUM */
+    case 13: /* FUNC_PROTO */
+        extra = (u64)vlen * 8;
+        break;
+    case 18: /* TYPE_TAG */
+        extra = 0;
+        break;
+    case 0:  /* UNKN */
+    case 2:  /* PTR */
+    case 7:  /* FWD */
+    case 8:  /* TYPEDEF */
+    case 9:  /* VOLATILE */
+    case 10: /* CONST */
+    case 11: /* RESTRICT */
+    case 12: /* FUNC */
+    case 16: /* FLOAT */
+        extra = 0;
+        break;
+    default:
+        return 0;
+    }
+    total = 12 + extra;
+    if (total > (u64)(end - p))
+        return 0;
+    return (unsigned long)total;
+}
+
+static bool status_btf_file_offsets(const u8 *blob, size_t len,
+                                    long *private_off, long *fop_off)
+{
+    struct status_btf_header h;
+    const u8 *types, *p, *end;
+    const char *strs;
+    unsigned long rec_size;
+    bool found_file = false;
+
+    if (!blob || len < sizeof(h) || !private_off || !fop_off)
+        return false;
+    copy_bytes(&h, blob, sizeof(h));
+    if (h.magic != 0xeb9f || h.version != 1 || h.flags != 0 ||
+        h.hdr_len < sizeof(h) || h.hdr_len > 256 || !h.type_len || !h.str_len)
+        return false;
+    if ((u64)h.hdr_len + h.type_off + h.type_len > len ||
+        (u64)h.hdr_len + h.str_off + h.str_len > len)
+        return false;
+
+    types = blob + h.hdr_len + h.type_off;
+    end = types + h.type_len;
+    strs = (const char *)(blob + h.hdr_len + h.str_off);
+    *private_off = -1;
+    *fop_off = -1;
+    for (p = types; p < end; p += rec_size) {
+        u32 info = status_btf_u32(p + 4);
+        u32 kind = (info >> 24) & 0x1f;
+        u32 vlen = info & 0xffff;
+
+        rec_size = status_btf_record_size(p, end);
+        if (!rec_size)
+            return false;
+
+        if (kind != 4 || !status_btf_name_eq(strs, h.str_len,
+                                              status_btf_u32(p), "file"))
+            continue;
+        found_file = true;
+        for (u32 i = 0; i < vlen; i++) {
+            const u8 *member = p + 12 + i * 12;
+            u32 name_off = status_btf_u32(member);
+            u32 bit_off = status_btf_u32(member + 8);
+            long byte_off = (long)((info >> 31) ? (bit_off & 0x00ffffff) : bit_off) / 8;
+
+            if (status_btf_name_eq(strs, h.str_len, name_off, "private_data"))
+                *private_off = byte_off;
+            else if (status_btf_name_eq(strs, h.str_len, name_off, "f_op"))
+                *fop_off = byte_off;
+        }
+        break;
+    }
+    return found_file && *private_off >= 0 && *fop_off >= 0;
+}
+
+static long status_btf_private_data_offset(long *fop_off)
+{
+    static const char path[] = "/sys/kernel/btf/vmlinux";
+    struct file *filp;
+    loff_t len, pos = 0;
+    void *blob;
+    long private_off = -1, parsed_fop_off = -1;
+    int tries = 0;
+
+    if (!filp_open_fn || !filp_close_fn || !kernel_read_fn ||
+        !vfs_llseek_fn || !vmalloc_fn || !vfree_fn)
+        return -1;
+    filp = filp_open_fn(path, O_RDONLY, 0);
+    if (!filp || IS_ERR(filp))
+        return -1;
+    len = vfs_llseek_fn(filp, 0, SEEK_END);
+    if (len < (loff_t)sizeof(struct status_btf_header) ||
+        len > (loff_t)SELINUX_STATUS_BTF_MAX_SIZE) {
+        filp_close_fn(filp, 0);
+        return -1;
+    }
+    vfs_llseek_fn(filp, 0, SEEK_SET);
+    blob = vmalloc_fn((unsigned long)len);
+    if (!blob) {
+        filp_close_fn(filp, 0);
+        return -1;
+    }
+    while (pos < len && tries++ < 128) {
+        ssize_t n = call_kernel_read_file(filp, (char *)blob + pos,
+                                          (size_t)(len - pos), &pos);
+        if (n <= 0)
+            break;
+    }
+    filp_close_fn(filp, 0);
+    if (pos == len)
+        status_btf_file_offsets((const u8 *)blob, (size_t)len,
+                                &private_off, &parsed_fop_off);
+    vfree_fn(blob);
+    if (private_off >= 0 && parsed_fop_off >= 0)
+        *fop_off = parsed_fop_off;
+    return private_off;
+}
+
+static long resolve_status_private_data_offset(void)
+{
+    long off = READ_ONCE(g_status_private_data_off);
+
+    if (off >= 0)
+        return off;
+
+    /* struct file is __randomize_layout on Android GKI.  Do not infer member
+     * offsets from the kernel version; only accept offsets from runtime BTF. */
+    {
+        long fop_off = -1;
+
+        off = status_btf_private_data_offset(&fop_off);
+        if (fop_off >= 0)
+            WRITE_ONCE(g_status_f_op_off, fop_off);
+    }
+
+    if (off >= 0 && off <= 0x4000)
+        WRITE_ONCE(g_status_private_data_off, off);
+    return off;
+}
+
+static void before_sel_read_handle_status(hook_fargs4_t *a, void *u)
+{
+    unsigned long buf = (unsigned long)a->arg1;
+    size_t count = (size_t)a->arg2;
+    loff_t *ppos = (loff_t *)a->arg3;
+    loff_t pos = ppos ? *ppos : 0;
+    size_t n;
+    int copied;
+
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (pos < 0) {
+        a->ret = (uint64_t)(long)-EINVAL;
+        a->skip_origin = 1;
+        return;
+    }
+    if (!count || pos >= (loff_t)SELINUX_STATUS_SIZE) {
+        a->ret = 0;
+        a->skip_origin = 1;
+        return;
+    }
+    n = count;
+    if (n > (size_t)(SELINUX_STATUS_SIZE - pos))
+        n = (size_t)(SELINUX_STATUS_SIZE - pos);
+    copied = compat_copy_to_user((void *)buf, g_clean_status_bytes + pos,
+                                 (int)n);
+    if (copied <= 0) {
+        a->ret = (uint64_t)(long)-EFAULT;
+        a->skip_origin = 1;
+        return;
+    }
+    if (ppos)
+        *ppos = pos + (loff_t)copied;
+    a->ret = (uint64_t)copied;
+    a->skip_origin = 1;
+}
+
+static void after_status_open(hook_fargs2_t *a, void *u)
+{
+    struct file *filp = (struct file *)a->arg1;
+    long off;
+
+    if (should_bypass_clean_filter(current_uid()) || (long)a->ret != 0 ||
+        !filp || !g_fake_status_page || !vmalloc_to_page_fn)
+        return;
+    if (!copy_from_kernel_nofault_fn)
+        return;
+    off = resolve_status_private_data_offset();
+    if (off < 0 || off > 0x4000)
+        return;
+
+    /* Do not write unless BTF also supplied the f_op offset and the file is
+     * positively identified as a SELinux status file. */
+    {
+        unsigned long fop_off;
+        unsigned long fop_value;
+        unsigned long expected = (unsigned long)lookup_name_optional_suffix(
+            "sel_handle_status_ops");
+
+        fop_off = (unsigned long)READ_ONCE(g_status_f_op_off);
+        if ((long)fop_off < 0)
+            return;
+        if (!expected ||
+            copy_from_kernel_nofault_fn(&fop_value,
+                (const char *)filp + fop_off, sizeof(fop_value)) != 0 ||
+            fop_value != expected)
+            return;
+    }
+
+    {
+        void *page = vmalloc_to_page_fn(g_fake_status_page);
+
+        if (!page)
+            return;
+        WRITE_ONCE(*(void **)((char *)filp + off), page);
+    }
+}
+
+static bool install_status_read_open_hooks(void)
+{
+    unsigned long addr;
+    hook_err_t err;
+    bool installed = false;
+
+    addr = (unsigned long)lookup_name_optional_suffix("sel_read_handle_status");
+    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        err = hook_wrap((void *)addr, 4, before_sel_read_handle_status,
+                        NULL, NULL);
+        if (err == HOOK_NO_ERR) {
+            record_inline_hook((void *)addr, before_sel_read_handle_status, NULL);
+            WRITE_ONCE(g_status_read_hooked, true);
+            installed = true;
+            pr_info("[selinux_hook] status read hook installed @%px\n",
+                    (void *)addr);
+        } else {
+            pr_warn("[selinux_hook] status read hook failed err=%d\n", (int)err);
+        }
+    }
+
+    {
+        const char *names[] = {
+            "my_sel_open_handle_status",
+            "sel_open_handle_status",
+        };
+        unsigned long previous = 0;
+
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            addr = (unsigned long)lookup_name_optional_suffix(names[i]);
+            if (!addr || addr == previous)
+                continue;
+            previous = addr;
+            if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+                pr_warn("[selinux_hook] status open hook slots exhausted\n");
+                break;
+            }
+            err = hook_wrap((void *)addr, 2, NULL, after_status_open, NULL);
+            if (err != HOOK_NO_ERR) {
+                pr_warn("[selinux_hook] status open hook failed @%px err=%d\n",
+                        (void *)addr, (int)err);
+                continue;
+            }
+            record_inline_hook((void *)addr, NULL, after_status_open);
+            WRITE_ONCE(g_status_open_hooked, true);
+            installed = true;
+            pr_info("[selinux_hook] status open hook installed @%px\n",
+                    (void *)addr);
+        }
+    }
+
+    if (READ_ONCE(g_status_private_data_off) < 0)
+        resolve_status_private_data_offset();
+    return installed;
+}
+
 static bool install_status_page_redirect(void)
 {
     unsigned long addr;
@@ -1953,6 +2301,13 @@ static long init(const char *args, const char *event, void *__user r)
     if (status_page_redirect) pr_info("[selinux_hook] status page redirect successfully\n");
     else pr_warn("[selinux_hook] status page redirect failed\n");
     /* On failure, leave the kernel's native status mmap path untouched. */
+    if (install_status_read_open_hooks())
+        pr_info("[selinux_hook] status read/open camouflage hooks installed read=%d open=%d private_data_off=%ld\n",
+                READ_ONCE(g_status_read_hooked) ? 1 : 0,
+                READ_ONCE(g_status_open_hooked) ? 1 : 0,
+                READ_ONCE(g_status_private_data_off));
+    else
+        pr_warn("[selinux_hook] status read/open hooks unavailable\n");
 
     if (!security_load_policy_fn) {
         pr_warn("[selinux_hook] cannot find security_load_policy, deferred clean policy capture disabled\n");
@@ -2054,21 +2409,17 @@ static long exit_(void *__user r)
      * tear it down before releasing that policydb. */
     selinux_policy_backend_destroy();
 
-    /*
-     * The fake page is returned through selinux_kernel_status_page() and may
-     * still be referenced by already-open status files or VMAs.  Freeing it
-     * here prevents a persistent vmalloc leak, but deliberately accepts the
-     * resulting stale-reference/UAF risk during module unload.
-     */
+    /* Already-open status files or VMAs can outlive this module.  Keep the
+     * single backing page allocated rather than leave stale references behind. */
     if (g_fake_status_page) {
-        pr_warn("[selinux_hook] UNSAFE: forcing fake SELinux status page free at exit; stale file/VMA references may cause UAF or a kernel crash\n");
-        if (vfree_fn) {
-            vfree_fn(g_fake_status_page);
-            g_fake_status_page = NULL;
-            WRITE_ONCE(g_status_page_redirect_hooked, false);
-        } else {
-            pr_err("[selinux_hook] cannot free fake SELinux status page: vfree is unavailable; vmalloc memory remains allocated\n");
-        }
+        pr_info("[selinux_hook] leaving fake status page %px allocated to avoid stale file/VMA UAF\n",
+                g_fake_status_page);
+        g_fake_status_page = NULL;
+        WRITE_ONCE(g_status_page_redirect_hooked, false);
+        WRITE_ONCE(g_status_read_hooked, false);
+        WRITE_ONCE(g_status_open_hooked, false);
+        WRITE_ONCE(g_status_private_data_off, -1);
+        WRITE_ONCE(g_status_f_op_off, -1);
     }
 
     g_policy_capture_in_progress = false;
