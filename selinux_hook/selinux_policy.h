@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef __SELINUX_MAF_POLICY_H
 #define __SELINUX_MAF_POLICY_H
 
