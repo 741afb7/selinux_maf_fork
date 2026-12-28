@@ -100,6 +100,7 @@ static void *g_clean_policydb;
 static u32 g_clean_eval_depth;
 static u32 g_selinux_setprocattr_probe_count;
 static bool g_policy_capture_in_progress;
+static bool g_userdebug_expansion_detected;
 
 struct access_probe {
     u32 id;
@@ -1059,6 +1060,38 @@ static bool contains_magisk(const char *s, size_t len)
     return contains_case_literal(s, len, "magisk");
 }
 
+static bool is_userdebug_expansion_access_query(const char *q, size_t len)
+{
+    if (!q || !len)
+        return false;
+
+    /* shell -> su transition probe */
+    if (contains_case_literal(q, len, ":shell:") &&
+        contains_case_literal(q, len, ":su:"))
+        return true;
+
+    /* contextExists() may query adbroot as both source and target. */
+    return contains_case_literal(q, len, "adbroot");
+}
+
+static bool is_userdebug_expansion_context_query(const char *q, size_t len)
+{
+    if (!q || !len)
+        return false;
+
+    return contains_case_literal(q, len, ":su:") ||
+           contains_case_literal(q, len, "adbroot");
+}
+
+static void log_userdebug_expansion_block(void)
+{
+    if (READ_ONCE(g_userdebug_expansion_detected))
+        return;
+
+    WRITE_ONCE(g_userdebug_expansion_detected, true);
+    pr_info("[selinux_hook] DETECTED userdebug SELinux expansion (shell->su / adbroot) — blocking app policy probes\n");
+}
+
 static bool contains_case_lit(const char *s, size_t len, const char *lit, size_t lit_len)
 {
     size_t i;
@@ -1402,6 +1435,13 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
     if (should_bypass_clean_filter(uid))
         return;
 
+    if (is_userdebug_expansion_access_query(sample, ACCESS_SAMPLE_MAX)) {
+        a->local.data0 = 2;
+        a->skip_origin = 1;
+        log_userdebug_expansion_block();
+        return;
+    }
+
     n = READ_ONCE(g_clean_access_count) + 1;
     WRITE_ONCE(g_clean_access_count, n);
 
@@ -1439,6 +1479,12 @@ static void before_sel_write_context(hook_fargs4_t *a, void *u)
     if (should_bypass_clean_filter(uid))
         return;
 
+    if (is_userdebug_expansion_context_query(sample, ACCESS_SAMPLE_MAX)) {
+        a->local.data0 = 2;
+        a->skip_origin = 1;
+        return;
+    }
+
     n = READ_ONCE(g_clean_access_count) + 1;
     WRITE_ONCE(g_clean_access_count, n);
 
@@ -1467,6 +1513,12 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
 
     if (!a->local.data0)
         return;
+
+    /* data0==2 marks a blocked userdebug expansion query. */
+    if ((u32)a->local.data0 == 2) {
+        a->ret = (uint64_t)(long)-EINVAL;
+        return;
+    }
 
     id = (u32)a->local.data1;
     slot = (u32)a->local.data2;
@@ -1589,6 +1641,7 @@ static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
     const char *name = (const char *)a->arg0;
     const char *value = (const char *)a->arg1;
     size_t size = (size_t)a->arg2;
+    char sample[ACCESS_SAMPLE_MAX];
     uid_t uid = current_uid();
     u32 n;
 
@@ -1605,6 +1658,15 @@ static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
 
     if (should_bypass_clean_filter(uid) || !str_eq_lit(name, "current"))
         return;
+
+    sample[0] = '\0';
+    copy_query_sample(sample, value, size);
+    if (is_userdebug_expansion_context_query(sample, ACCESS_SAMPLE_MAX)) {
+        a->skip_origin = 1;
+        a->ret = (uint64_t)(long)-EINVAL;
+        log_userdebug_expansion_block();
+        return;
+    }
 
     if (!enter_clean_eval_scope())
         return;
@@ -1657,9 +1719,19 @@ static void before_context_to_sid_common(hook_fargs7_t *a, const char *context,
     u32 clean_sid = 0;
     int rc;
 
-    if (!current_in_inode_clean_eval_scope() || force ||
-        !selinux_policy_backend_ready())
+    if (!current_in_inode_clean_eval_scope() || force)
         return;
+
+    if (is_userdebug_expansion_context_query(context, context_len)) {
+        a->skip_origin = 1;
+        a->ret = (uint64_t)(long)-EINVAL;
+        log_userdebug_expansion_block();
+        return;
+    }
+
+    if (!selinux_policy_backend_ready())
+        return;
+
     rc = selinux_policy_context_to_sid(context, context_len, &clean_sid, gfp);
     if (rc) {
         a->skip_origin = 1;
