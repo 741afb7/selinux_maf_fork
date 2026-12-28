@@ -29,7 +29,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
           fetch-depth: 1
 
       - name: Update system and install dependencies
@@ -47,7 +46,7 @@ jobs:
         run: |
           mkdir target
 
-          for dir in $(ls -d */ | grep -v '^KernelPatch/$\|^target/$\|^arm-gnu-toolchain'); do
+          for dir in $(ls -d */ | grep -v '^headers/$\|^target/$\|^arm-gnu-toolchain'); do
             make -C ${dir}
             mv ${dir}*.kpm target
           done

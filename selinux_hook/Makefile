@@ -1,7 +1,7 @@
 SELINUX_VERSION := 1.1.9.2
 
 ifndef KP_DIR
-    KP_DIR = ../KernelPatch
+    KP_DIR = ../headers
 endif
 
 OS_NAME = $(shell uname | tr A-Z a-z)
@@ -43,7 +43,7 @@ CFLAGS += -std=gnu99
 
 INCLUDE_DIRS := . include patch/include linux linux/include linux/security/selinux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 
-INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
+INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/$(dir))
 
 objs := selinux_hook.o selinux_policy.o
 

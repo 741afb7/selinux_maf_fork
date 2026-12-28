@@ -1,0 +1,48 @@
+# Prerequisites
+*.d
+
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+
+# Libraries
+*.lib
+*.a
+*.la
+*.lo
+
+*.bin
+*.elf
+
+# kernel patch module
+*.kpm
+
+kpimg
+kpimg-x86
+
+*.img
+kernel
+kernel-*
+bzImage.kernel
+bzImage-*
+*.bat
+
+# build/test artifacts: binaries, compressed blobs, logs
+bzImage
+kptools
+*.gz
+*.flat
+*.log
+*.err
+
+# x86 build tree
+.x86obj/
+
+# ad-hoc qemu/gdb debug helpers
+gdb_*.cmd
+*.sh
+*.py
+__pycache__/
+*.cpio
